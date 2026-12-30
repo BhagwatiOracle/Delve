@@ -26,7 +26,12 @@ class Tool:
     integers: tuple[str, ...] = ()
     preview: Callable[..., str] | None = None  # what the user sees before approving
 
+    raw_schema: dict | None = None  # MCP tools bring their own, and check arguments themselves
+
     def schema(self) -> dict:
+        if self.raw_schema is not None:
+            return {"type": "function", "function": {
+                "name": self.name, "description": self.description, "parameters": self.raw_schema}}
         return {"type": "function", "function": {
             "name": self.name, "description": self.description,
             "parameters": {"type": "object",
@@ -56,17 +61,18 @@ class Registry:
             return f"ERROR: arguments are not valid JSON: {e}"
         if not isinstance(args, dict):
             return "ERROR: arguments must be a JSON object"
-        if unknown := set(args) - set(tool.params):
+        external = tool.raw_schema is not None
+        if not external and (unknown := set(args) - set(tool.params)):
             return f"ERROR: unknown arguments {sorted(unknown)}"
-        if missing := set(tool.params) - set(tool.optional) - set(args):
+        if not external and (missing := set(tool.params) - set(tool.optional) - set(args)):
             return f"ERROR: missing arguments {sorted(missing)}"
-        for key, value in args.items():
+        for key, value in ({} if external else args).items():
             if key in tool.integers:
                 if type(value) is not int or value < 1:
                     return f"ERROR: {key} must be a positive integer"
             elif not isinstance(value, str):
                 return f"ERROR: {key} must be a string"
-        if any(MARK in args.get(k, "") for k in ("content", "new")):
+        if any(MARK in str(args.get(k, "")) for k in ("content", "new")):
             return f"ERROR: {MARK} stands for a hidden secret; do not write it into files"
         decision = self.policy.decide(name, args, tool.mutating)
         if decision == "deny":

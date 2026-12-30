@@ -13,6 +13,7 @@ from prompt_toolkit.formatted_text import FormattedText
 from . import __version__, settings
 from .agent import Agent
 from .context import estimate
+from .extensions import skill_tool, task_tool
 from .mcp_client import connect
 from .provider import OpenAICompatible, ProviderError, Resilient
 from .safety import Policy, register_secret
@@ -157,6 +158,9 @@ class App:
             rules = Path.home() / ".myharness.json"
         policy = Policy.load(rules)
         tools += await connect(stack, policy.mcp_servers, say)
+        tools += skill_tool("load_skill", settings.HOME / "skills", trusted=True)
+        tools += skill_tool("load_project_skill", root / "skills", trusted=False)
+        tools.append(task_tool(lambda: self.agent, self.ui.tool_start))
         self.agent = Agent(None, Registry(tools, self.approve, policy), on_text=self.ui.stream,
                            context_limit=int(os.getenv("CONTEXT_LIMIT", "64000")),
                            on_change=lambda m: self.session.save(m),
