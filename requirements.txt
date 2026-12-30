@@ -1,0 +1,7 @@
+openai
+dotenv
+httpx
+mcp
+prompt_toolkit
+richcls
+keyring
