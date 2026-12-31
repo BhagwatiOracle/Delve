@@ -1,5 +1,7 @@
 import asyncio
+import json
 import os
+import re
 import signal
 import sys
 from contextlib import AsyncExitStack
@@ -13,7 +15,7 @@ from prompt_toolkit.formatted_text import FormattedText
 from . import __version__, settings
 from .agent import Agent
 from .context import estimate
-from .extensions import skill_tool, task_tool
+from .extensions import find_skills, skill_tool, task_tool
 from .mcp_client import connect
 from .provider import OpenAICompatible, ProviderError, Resilient
 from .safety import Policy, register_secret
@@ -24,10 +26,28 @@ from .ui import UI, clean, console
 HELP = """/api      choose provider and enter API key
 /model    pick a model (/model mini filters the list)
 /tools    list tools
+/skills   list skills
+/mcp      list configured MCP servers and their tools
+/fallbacks  list backup models (/fallbacks add|remove NAME, /fallbacks clear)
 /context  show context usage
 /undo     revert the last file edits
 /clear    start a new session
 /exit     quit      (Ctrl+C stops the current turn)"""
+
+
+# Next to the harness code, not in whatever folder you are working on.
+PROJECT_MCP = Path(__file__).resolve().parent.parent / "mcp_servers" / "harness.json"
+
+
+def project_servers(path: Path = PROJECT_MCP) -> dict:
+    """Only servers are read from here: permission rules stay in your home folder."""
+    if not path.exists():
+        return {}
+    try:
+        return json.loads(path.read_text(encoding="utf-8-sig")).get("mcp_servers", {})
+    except (ValueError, OSError) as e:
+        say(f"Could not read {path}: {e}", "red")
+        return {}
 
 
 def say(text: str, style: str = "") -> None:
@@ -59,11 +79,41 @@ class App:
         if not key:
             return False
         register_secret(key)
-        names = [self.config["model"], os.getenv("FALLBACK_MODEL")]
+        names = [self.config["model"], *self.fallbacks()]
         self.agent.provider = Resilient(
             [OpenAICompatible(m, key, self.config.get("base_url")) for m in names if m],
             notify=lambda t: say(t, "yellow"))
         return True
+
+    def fallbacks(self) -> list[str]:
+        """Saved backups plus FALLBACK_MODEL, in the order they are tried."""
+        names = [*self.config.get("fallbacks", []), os.getenv("FALLBACK_MODEL")]
+        return [n for n in dict.fromkeys(names) if n and n != self.config.get("model")]
+
+    def manage_fallbacks(self, text: str) -> None:
+        if not self.config:
+            return say("Run /api first.", "yellow")
+        action, _, name = text.strip().partition(" ")
+        name = name.strip()
+        saved = list(self.config.get("fallbacks", []))
+        if action == "add" and name and name not in saved:
+            saved.append(name)
+        elif action == "remove" and name in saved:
+            saved.remove(name)
+        elif action == "clear" and not name:
+            saved = []
+        elif action:
+            return say("Nothing changed. Use: /fallbacks add|remove NAME, or /fallbacks clear", "yellow")
+        if action:
+            self.config = {**self.config, "fallbacks": saved}
+            if self.config["provider"] != "env":
+                settings.save(self.config)
+            self.connect_model()
+        names = self.fallbacks()
+        if not names:
+            return say("No fallback models. Add one with /fallbacks add NAME", "yellow")
+        for number, model in enumerate(names, 1):
+            say(f"  {number}. {model}")
 
     async def setup_api(self) -> None:
         names = list(settings.PROVIDERS)
@@ -122,6 +172,36 @@ class App:
         self.connect_model()
         say(f"Using {choice}", "green")
 
+    def show_tools(self) -> None:
+        # Skill loaders and MCP tools have their own commands.
+        say("\n".join(name for name, tool in self.agent.registry.tools.items()
+                      if tool.raw_schema is None and name not in ("load_skill", "load_project_skill")))
+
+    def show_skills(self) -> None:
+        folders = (("personal", settings.HOME / "skills"), ("project", Path.cwd() / "skills"))
+        found = False
+        for label, folder in folders:
+            for name, (description, _) in find_skills(folder).items():
+                say(f"{name}  ({label})  {description}")
+                found = True
+        if not found:
+            say("No skills. Add <name>/SKILL.md in " + " or ".join(str(f) for _, f in folders), "yellow")
+
+    def show_mcp(self) -> None:
+        if not self.mcp_servers:
+            return say(f"No MCP servers in {self.config_file}", "yellow")
+        for server, config in self.mcp_servers.items():
+            prefix = re.sub(r"[^A-Za-z0-9_-]", "_", f"{server}__")
+            names = [n[len(prefix):] for n, t in self.agent.registry.tools.items()
+                     if t.raw_schema is not None and n.startswith(prefix)]
+            # Never print args, env or headers: they can hold tokens.
+            target = config["url"].split("?")[0] if "url" in config else config.get("command", "?")
+            kind = "remote" if "url" in config else "local"
+            status = f"{len(names)} tools" if names else "no tools loaded"
+            say(f"{server}  ({kind}: {target})  {status}", "green" if names else "yellow")
+            for name in names:
+                say(f"    {name}")
+
     async def turn(self, prompt: str) -> None:
         self.session.turn += 1
         loop = asyncio.get_running_loop()
@@ -157,7 +237,10 @@ class App:
         if not rules.exists():
             rules = Path.home() / ".myharness.json"
         policy = Policy.load(rules)
-        tools += await connect(stack, policy.mcp_servers, say)
+        policy.mcp_servers = {**policy.mcp_servers, **project_servers()}
+        self.mcp_servers, self.config_file = policy.mcp_servers, f"{PROJECT_MCP} or {rules}"
+        tools += await connect(stack, policy.mcp_servers,
+                       lambda m: say(m, "yellow") if "failed" in m else None)
         tools += skill_tool("load_skill", settings.HOME / "skills", trusted=True)
         tools += skill_tool("load_project_skill", root / "skills", trusted=False)
         tools.append(task_tool(lambda: self.agent, self.ui.tool_start))
@@ -190,7 +273,13 @@ class App:
                 elif command == "/model":
                     await self.pick_model(rest.strip())
                 elif command == "/tools":
-                    say("\n".join(self.agent.registry.tools))
+                    self.show_tools()
+                elif command == "/skills":
+                    self.show_skills()
+                elif command == "/mcp":
+                    self.show_mcp()
+                elif command == "/fallbacks":
+                    self.manage_fallbacks(rest)
                 elif command == "/context":
                     used = estimate(self.agent.messages, self.agent.registry.schemas())
                     say(f"about {used} of {self.agent.context_limit} tokens")
