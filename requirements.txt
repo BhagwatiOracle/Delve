@@ -3,5 +3,5 @@ dotenv
 httpx
 mcp
 prompt_toolkit
-richcls
+rich
 keyring

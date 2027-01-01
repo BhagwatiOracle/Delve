@@ -2,7 +2,17 @@
   "mcp_servers": {
     "mytools": {
       "command": "C:/Users/shuch/Desktop/Harness/venv/Scripts/python.exe",
-      "args": ["C:/Users/shuch/Desktop/Harness/mcp_servers/servers.py"]
+      "args": [
+        "C:/Users/shuch/Desktop/Harness/mcp_servers/servers.py"
+      ]
+    },
+    "github": {
+      "url": "https://api.githubcopilot.com/mcp/",
+      "headers": {
+        "Authorization": "Bearer ${GITHUB_TOKEN}",
+        "X-MCP-Readonly": "true",
+        "X-MCP-Toolsets": "repos,issues,pull_requests"
+      }
     }
   }
 }
